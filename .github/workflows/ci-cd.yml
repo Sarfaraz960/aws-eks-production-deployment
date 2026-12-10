@@ -1,0 +1,66 @@
+name: Build, publish and deploy to EKS
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  test-build-deploy:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+      - name: Application smoke test
+        run: |
+          cd app
+          python -c "from app import app; c=app.test_client(); assert c.get('/health').status_code == 200; assert c.get('/').status_code == 200"
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push Docker image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" ./app
+          docker push "$REGISTRY/$REPOSITORY:$IMAGE_TAG"
+      - name: Configure kubectl
+        run: aws eks update-kubeconfig --region "${{ vars.AWS_REGION }}" --name "${{ vars.EKS_CLUSTER_NAME }}"
+      - name: Deploy with Helm
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          helm upgrade --install eks-demo ./helm/eks-demo \
+            --set image.repository="$REGISTRY/$REPOSITORY" \
+            --set image.tag="$IMAGE_TAG" \
+            --wait --timeout 5m
+          kubectl rollout status deployment/eks-demo --timeout=180s
+  pull-request-validation:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r app/requirements.txt
+      - run: cd app && python -c "from app import app; assert app.test_client().get('/health').status_code == 200"
+      - run: docker build -t eks-production-demo:pr ./app
